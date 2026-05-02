@@ -1,0 +1,6 @@
+.build/
+dist/
+packaging/Klippy.iconset/
+packaging/AppIcon.icns
+*.o
+*.d
