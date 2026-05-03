@@ -1,16 +1,29 @@
 # Klippy
 
-A lightweight macOS menu bar app that keeps your last 5 clipboard entries one click away.
+A lightweight macOS menu bar app that keeps your last 10 clipboard entries (5 recent + 5 pinnable) one click away.
 
-Built with Swift 6 + AppKit + SwiftUI. No Electron, no Node, no sandbox — a 314 KB native arm64 binary that wakes the CPU ~6× less often than a naive polling implementation.
+Built with Swift 6 + AppKit + SwiftUI. No Electron, no Node, no sandbox — a native arm64 binary that wakes the CPU ~6× less often than a naive polling implementation.
 
 ---
 
 ## How it works
 
-Klippy sits in the menu bar. Click the **K** icon → a popover shows your last 5 copied texts as cards. Click any card to copy it back. Duplicates are promoted to the top instead of creating a second entry. "Clear History" wipes the list; "Quit" exits.
+Klippy sits in the menu bar. Click the **K** icon (or press `⌘⇧K` from anywhere) → a popover shows up to 10 clipboard entries split into two sections: **Pinned** (up to 5, persist through Clear) and **Recent** (up to 5, rotate as new items arrive). Click any card to copy it back. Hover a card to pin/unpin it using the button in the bottom-right corner. "Clear Recent" wipes only the recent list; pinned entries are unaffected.
 
 Clipboard monitoring is done by polling `NSPasteboard.changeCount` every 1 second (with a 0.5 s timer tolerance so macOS can coalesce the wakeup with other system timers). There is no native change-notification API for the general pasteboard, so polling is the correct approach — used by every major clipboard manager on macOS.
+
+---
+
+## Keyboard shortcuts
+
+| Shortcut | Action |
+|---|---|
+| `⌘⇧K` | Open / close Klippy from any app (global) |
+| `⌘1` – `⌘5` | Copy recent item 1–5 (when popover is open) |
+| `⌘6` – `⌘9` | Copy pinned item 1–4 (when popover is open) |
+| `⌘Q` | Quit Klippy |
+
+The global `⌘⇧K` shortcut is registered via the Carbon `RegisterEventHotKey` API, which works system-wide without requiring Accessibility permission from the user.
 
 ---
 
@@ -23,9 +36,10 @@ ClipboardHistory/
 │   └── Klippy/
 │       ├── main.swift                   ← NSApplication entry point
 │       ├── AppDelegate.swift            ← composition root, owns lifecycle
-│       ├── ClipboardMonitor.swift       ← pasteboard polling, history state
+│       ├── ClipboardMonitor.swift       ← pasteboard polling, pinned/recent state
+│       ├── HotkeyManager.swift          ← global ⌘⇧K via Carbon RegisterEventHotKey
 │       ├── StatusBarController.swift    ← NSStatusItem, NSPopover, menu-bar icon
-│       └── HistoryView.swift            ← SwiftUI grid UI (cards, footer)
+│       └── HistoryView.swift            ← SwiftUI grid UI (cards, pin buttons, footer)
 ├── packaging/
 │   ├── Info.plist                       ← app bundle metadata
 │   ├── make-icon.swift                  ← generates AppIcon.icns at all sizes
@@ -59,7 +73,12 @@ Owns strong references to both long-lived objects. Without these references both
 
 ### `ClipboardMonitor`
 
-`@Observable` (macOS 14+) so SwiftUI auto-subscribes to `history` changes without manual bindings or `@Published`.
+`@Observable` (macOS 14+) so SwiftUI auto-subscribes to state changes without manual bindings or `@Published`. Maintains two separate arrays:
+
+- `pinned: [ClipboardEntry]` — max 5, never cleared by "Clear Recent", reordered by `togglePin(id:)`
+- `recent: [ClipboardEntry]` — max 5, rotates as new items arrive, cleared by `clearHistory()`
+
+`ClipboardEntry` is a struct with a stable `UUID` identity and the copied `text`.
 
 Key implementation notes:
 
@@ -67,25 +86,30 @@ Key implementation notes:
 - **`RunLoop.main.add(timer, forMode: .common)`** — without `.common`, the timer fires in `.default` mode only. When the user opens the popover, AppKit switches to `.eventTracking` mode, pausing `.default` timers. `.common` covers both.
 - **`MainActor.assumeIsolated`** in the timer closure — the class is `@MainActor`-isolated, and since the timer fires on `RunLoop.main`, the assumption is always correct. This keeps Swift 6 strict-concurrency satisfied.
 - **Timer tolerance of 0.5 s** — allows macOS to batch this wakeup with other system timers, significantly reducing power use at no perceptible cost.
-- **Duplicate promotion** — if you copy something already in history, `history.removeAll { $0 == text }` strips it first, then `insert(_:at: 0)` puts it at the top.
+- **Pinned entries are skipped during polling** — if a newly copied string already exists in `pinned`, it is ignored to avoid duplication across sections.
+
+### `HotkeyManager`
+
+Registers the global `⌘⇧K` shortcut using Carbon's `RegisterEventHotKey`. This is the correct API for global hotkeys on macOS — it works without Accessibility permission (unlike `CGEventTap`) and fires via the Carbon event system on the main thread. A C-compatible callback uses an `Unmanaged` context pointer to bridge back into the Swift object and invoke `onActivate`.
 
 ### `StatusBarController`
 
-Owns the `NSStatusItem` and `NSPopover`. The menu-bar icon is a custom **programmatic template image**: a filled rounded square with a "K" glyph knocked out via `NSGraphicsContext.compositingOperation = .destinationOut`. Being a template image, macOS auto-tints it to match the current menu-bar appearance (light, dark, highlighted).
+Owns the `NSStatusItem`, `NSPopover`, and `HotkeyManager`. The menu-bar icon is a custom **programmatic template image**: a filled rounded square with a "K" glyph knocked out via `NSGraphicsContext.compositingOperation = .destinationOut`. Being a template image, macOS auto-tints it to match the current menu-bar appearance (light, dark, highlighted).
 
-Click behaviour:
-- First click → `popover.show(relativeTo:of:preferredEdge:)` + global event monitor for clicks outside
-- Second click or outside click → `popover.performClose` + remove event monitor
+Click / hotkey behaviour:
+- Menu-bar click or `⌘⇧K` → `popover.show(relativeTo:of:preferredEdge:)` + global mouse event monitor for clicks outside
+- Second click, `⌘⇧K` again, or outside click → `popover.performClose` + remove event monitor
 
 ### `HistoryView` (SwiftUI)
 
 A 2-column `LazyVGrid` of `ClipboardCard` views inside a fixed-width (380 pt) `VStack`. The popover uses `NSHostingController` with `sizingOptions: [.preferredContentSize]` so it auto-sizes to the SwiftUI view's intrinsic size.
 
 `ClipboardCard` features:
-- Hover highlight — `onHover` drives border color and copy icon visibility
-- Copy feedback — a green checkmark replaces the copy icon for 0.9 s after clicking
-- Full text stored in a `@State` variable; the card title is truncated for display only
-- `representedObject`-free design — full text lives in the SwiftUI value, not an AppKit side-channel
+- Hover highlight — `onHover` drives border color and icon visibility
+- **Top-right**: copy icon (`doc.on.doc`) on hover; green checkmark (`✓`) for 0.9 s after copying
+- **Bottom-right**: pin/unpin button on hover (always visible on pinned cards); disabled with tooltip when pinned slots are full
+- Pinned cards use an orange badge with a pin icon; recent cards use a numbered blue badge matching their `⌘N` shortcut
+- `⌘1`–`⌘9` keyboard shortcuts applied via an invisible overlay `Button` with `.keyboardShortcut` — active whenever the popover window is key
 
 ---
 
@@ -169,6 +193,7 @@ Steps at a high level:
 
 - **Homebrew Cask** — once a DMG is hosted on GitHub Releases, submit a PR to [homebrew-cask](https://github.com/Homebrew/homebrew-cask): `brew install --cask klippy`
 - **Sparkle** — in-app update framework; users get notified of new releases without re-downloading manually
-- **Configurable history size** — a settings popover to choose between 3, 5, 10 items
-- **Pin entries** — mark an item so it survives "Clear History"
-- **Rich-text / image support** — extend `ClipboardMonitor.poll()` to handle `NSPasteboard.PasteboardType.rtf` and `.tiff`
+- **Configurable history size** — a settings popover to choose between 3, 5, 10 items per section
+- **Customisable global shortcut** — let users rebind `⌘⇧K` to their preferred key combo
+- **Rich-text / image support** — extend `ClipboardMonitor.poll()` to handle `NSPasteboard.PasteboardType.rtf` and `.tiff` (store thumbnails for images to keep memory bounded)
+- **Search** — type to filter history cards while the popover is open

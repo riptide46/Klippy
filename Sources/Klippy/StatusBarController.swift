@@ -7,6 +7,7 @@ final class StatusBarController {
     private let monitor: ClipboardMonitor
     private let popover: NSPopover
     private var clickMonitor: Any?
+    private var hotkeyManager: HotkeyManager?
 
     init(monitor: ClipboardMonitor) {
         self.monitor = monitor
@@ -24,6 +25,12 @@ final class StatusBarController {
         let host = NSHostingController(rootView: view)
         host.sizingOptions = [.preferredContentSize]
         popover.contentViewController = host
+
+        // Global ⌘⇧K shortcut — no Accessibility permission needed via Carbon API
+        let hk = HotkeyManager()
+        hk.onActivate = { [weak self] in self?.togglePopover() }
+        hk.register()
+        hotkeyManager = hk
 
         if let button = statusItem.button {
             button.image = Self.makeMenuBarIcon()

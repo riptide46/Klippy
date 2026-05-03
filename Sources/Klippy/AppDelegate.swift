@@ -5,7 +5,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var clipboardMonitor: ClipboardMonitor?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        let monitor = ClipboardMonitor(maxItems: 5)
+        let monitor = ClipboardMonitor()
         let controller = StatusBarController(monitor: monitor)
         self.clipboardMonitor = monitor
         self.statusBarController = controller
